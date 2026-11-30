@@ -300,6 +300,8 @@
       text-transform: uppercase;
     }
 
+    [hidden] { display: none !important; }
+
     .server-list {
       display: grid;
       gap: 8px;
@@ -378,6 +380,14 @@
       font-weight: 650;
     }
 
+    .source-label {
+      padding: 12px 4px 1px;
+      color: var(--muted);
+      font: 700 10px/1.4 Doto, monospace;
+      letter-spacing: .015em;
+      text-align: center;
+    }
+
     .panel.error {
       min-height: 72px;
       border-radius: 999px;
@@ -439,10 +449,16 @@
             <span id="updatedLabel">—</span>
           </div>
           <div class="server-list" id="serverList"></div>
+          <div class="list-heading" id="webproxyHeading" hidden>
+            <span>WEB-прокси</span>
+            <span>новый тип</span>
+          </div>
+          <div class="server-list" id="webproxyList"></div>
           <div class="actions">
             <button class="glass-button" id="refreshButton" type="button">↻ Обновить</button>
             <button class="glass-button" id="collapseButton" type="button">Свернуть</button>
           </div>
+          <div class="source-label" id="sourceLabel">Источник: ваш бот · обновлено —</div>
         </section>
       </div>
       <p class="hint">Свежие MTProto-прокси с пингом из РФ</p>
@@ -452,17 +468,20 @@
     (() => {
       "use strict";
 
+      const REPORT_URL = "https://gist.githubusercontent.com/mishochik17/ecc1df0afb1a5b8130c3330b23d24951/raw/9e26dfeeb6e641a33dae4961196235bdb965b21b/report.json";
       const DATA_URL = "https://raw.githubusercontent.com/Chumbayoumba/free-telegram-proxy-russia-2026/main/mtproto.json";
-      const MAX_AGE_MS = 3 * 60 * 60 * 1000;
+      const PROXIES_URL = "https://raw.githubusercontent.com/Chumbayoumba/free-telegram-proxy-russia-2026/main/proxies.txt";
+      const LINKS_URL = "https://raw.githubusercontent.com/Chumbayoumba/free-telegram-proxy-russia-2026/main/proxy-list.txt";
+      const FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
       const TOP_N = 10;
+      const REPORT_TIMEOUT_MS = 45 * 1000;
+      const REPORT_POLL_MS = 2000;
       const app = window.Telegram && window.Telegram.WebApp;
       const panel = document.getElementById("panel");
       const finder = document.getElementById("finder");
-      const findButton = document.getElementById("findButton");
-      const buttonLabel = document.getElementById("buttonLabel");
-      const listView = document.getElementById("listView");
       const serverList = document.getElementById("serverList");
       const updatedLabel = document.getElementById("updatedLabel");
+      const sourceLabel = document.getElementById("sourceLabel");
       let state = "idle";
       let errorTimer = 0;
 
@@ -509,24 +528,18 @@
         panel.classList.toggle("loading", next === "loading");
         panel.classList.toggle("expanded", next === "list");
         panel.classList.toggle("error", next === "error");
-        findButton.disabled = next === "loading";
+        const currentFindButton = document.getElementById("findButton");
+        if (currentFindButton) currentFindButton.disabled = next === "loading";
         if (next === "idle") {
-          buttonLabel.textContent = "Найти прокси";
           finder.innerHTML = '<button class="glass-button find-button" id="findButton" type="button"><span class="find-icon" aria-hidden="true">✳</span><span id="buttonLabel">Найти прокси</span></button>';
           bindFindButton();
         } else if (next === "loading") {
           finder.innerHTML = '<button class="glass-button find-button" id="findButton" type="button" disabled><span class="find-icon" aria-hidden="true">✳</span><span class="loading-label">Ищу прокси…</span></button>';
-          findButtonRef();
         } else if (next === "list") {
           finder.innerHTML = '<div class="finder-title">Прокси найдены</div>';
         } else if (next === "error") {
           finder.innerHTML = '<div class="error-text">Не нашёл, попробуй ещё раз</div>';
         }
-      }
-
-      function findButtonRef() {
-        const button = document.getElementById("findButton");
-        if (button) button.disabled = true;
       }
 
       function bindFindButton() {
@@ -543,70 +556,243 @@
       async function findProxies() {
         if (state === "loading") return;
         startLoading();
-        const startedAt = performance.now();
+        const requestStartedAt = Date.now();
+        const animationStartedAt = performance.now();
         try {
-          const [response] = await Promise.all([
-            fetch(DATA_URL, { cache: "no-store" }),
-            new Promise(resolve => window.setTimeout(resolve, 900))
-          ]);
-          if (!response.ok) throw new Error("Не удалось загрузить список");
-          const data = await response.json();
-          const proxies = getFreshProxies(data);
-          if (!proxies.length) throw new Error("Свежих прокси нет");
-          const remaining = Math.max(0, 900 - (performance.now() - startedAt));
-          if (remaining) await new Promise(resolve => window.setTimeout(resolve, remaining));
-          renderProxies(proxies, data.updated);
+          let report = null;
+          if (app && app.initData && typeof app.sendData === "function" && hasReportUrl()) {
+            try {
+              app.sendData("get_proxies");
+              report = await pollBotReport(requestStartedAt);
+            } catch (error) {
+              console.warn("Отчёт бота недоступен, использую резервные источники:", error);
+            }
+          }
+          if (report) {
+            const proxies = getBotProxies(report);
+            const webproxy = getBotWebProxies(report);
+            if (!proxies.length && !webproxy.length) throw new Error("В отчёте бота пока нет прокси");
+            await keepLoadingMinimum(animationStartedAt);
+            renderProxies(proxies, webproxy, report.updated, "ваш бот");
+            return;
+          }
+
+          const fallback = await fetchFallbackProxies();
+          if (!fallback.proxies.length && !fallback.webproxy.length) throw new Error("Свежих прокси нет");
+          await keepLoadingMinimum(animationStartedAt);
+          renderProxies(fallback.proxies, fallback.webproxy, fallback.updated, "резервный список");
         } catch (error) {
           console.warn("Ошибка загрузки прокси:", error);
-          const remaining = Math.max(0, 900 - (performance.now() - startedAt));
-          if (remaining) await new Promise(resolve => window.setTimeout(resolve, remaining));
+          await keepLoadingMinimum(animationStartedAt);
           showError();
         }
       }
 
-      function getFreshProxies(data) {
-        if (!data || data.checked_from !== "RU" || !Array.isArray(data.proxies)) return [];
-        const updatedAt = Date.parse(data.updated);
-        const age = Date.now() - updatedAt;
-        if (!Number.isFinite(updatedAt) || age < 0 || age > MAX_AGE_MS) return [];
-
-        const unique = new Map();
-        for (const item of data.proxies) {
-          const host = typeof item.server === "string" ? item.server.trim() : "";
-          const port = Number(item.port);
-          const secret = typeof item.secret === "string" ? item.secret.trim() : "";
-          const ping = Number(item.ping_ms);
-          if (!host || !Number.isInteger(port) || port < 1 || port > 65535 ||
-              !secret || !Number.isFinite(ping) || ping < 0) continue;
-          const key = `${host.toLowerCase()}:${port}`;
-          const proxy = { host, port, secret, ping };
-          const existing = unique.get(key);
-          if (!existing || proxy.ping < existing.ping) unique.set(key, proxy);
-        }
-        return Array.from(unique.values()).sort((a, b) => a.ping - b.ping).slice(0, TOP_N);
+      function hasReportUrl() {
+        return /^https:\/\/gist\.githubusercontent\.com\//i.test(REPORT_URL);
       }
 
-      function renderProxies(proxies, updated) {
+      async function keepLoadingMinimum(startedAt) {
+        const remaining = Math.max(0, 900 - (performance.now() - startedAt));
+        if (remaining) await new Promise(resolve => window.setTimeout(resolve, remaining));
+      }
+
+      async function pollBotReport(requestStartedAt) {
+        const deadline = Date.now() + REPORT_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          const controller = new AbortController();
+          const requestTimeout = window.setTimeout(
+            () => controller.abort(),
+            Math.min(5000, deadline - Date.now())
+          );
+          try {
+            const separator = REPORT_URL.includes("?") ? "&" : "?";
+            const response = await fetch(`${REPORT_URL}${separator}v=${Date.now()}`, {
+              cache: "no-store",
+              signal: controller.signal
+            });
+            if (!response.ok) throw new Error(`Gist вернул HTTP ${response.status}`);
+            const report = await response.json();
+            if (Number(report.request_id) > requestStartedAt) return report;
+          } catch (error) {
+            console.debug("Ожидаю обновления Gist:", error);
+          } finally {
+            window.clearTimeout(requestTimeout);
+          }
+          const wait = Math.min(REPORT_POLL_MS, Math.max(0, deadline - Date.now()));
+          if (wait) await new Promise(resolve => window.setTimeout(resolve, wait));
+        }
+        return null;
+      }
+
+      function getBotProxies(report) {
+        if (!report || !Array.isArray(report.servers)) return [];
+        return normalizeRecords(report.servers.map(item => ({
+          ...item,
+          ping: item.ping_ru,
+          verified: Boolean(item.tag === "пинг из РФ" && item.ping_ru != null &&
+            Number.isFinite(Number(item.ping_ru)))
+        })));
+      }
+
+      function getBotWebProxies(report) {
+        if (!report || !Array.isArray(report.webproxy)) return [];
+        return normalizeRecords(report.webproxy.map(item => ({
+          ...item,
+          proxy_type: "webproxy",
+          verified: false
+        })));
+      }
+
+      function normalizeRecords(records) {
+        const unique = new Map();
+        for (const item of records) {
+          if (!item || typeof item.host !== "string") continue;
+          const host = item.host.trim();
+          const port = item.port == null ? null : Number(item.port);
+          const secret = typeof item.secret === "string" ? item.secret.trim() : "";
+          const ping = item.ping == null ? null : Number(item.ping);
+          if (!host || !secret || (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) ||
+              (item.proxy_type !== "webproxy" && port === null) ||
+              (ping !== null && (!Number.isFinite(ping) || ping < 0))) continue;
+          const key = `${host.toLowerCase()}:${port}:${item.proxy_type || "proxy"}`;
+          const proxy = {
+            host,
+            port,
+            secret,
+            ping,
+            verified: Boolean(item.verified),
+            proxy_type: item.proxy_type || "proxy"
+          };
+          const old = unique.get(key);
+          if (!old || (proxy.ping !== null && (old.ping === null || proxy.ping < old.ping))) {
+            unique.set(key, proxy);
+          }
+        }
+        return Array.from(unique.values()).sort((a, b) => {
+          if (a.verified !== b.verified) return a.verified ? -1 : 1;
+          return (a.ping ?? Number.MAX_SAFE_INTEGER) - (b.ping ?? Number.MAX_SAFE_INTEGER);
+        });
+      }
+
+      async function fetchFallbackProxies() {
+        const responses = await Promise.allSettled([
+          fetch(DATA_URL, { cache: "no-store" }),
+          fetch(PROXIES_URL, { cache: "no-store" }),
+          fetch(LINKS_URL, { cache: "no-store" })
+        ]);
+        const records = [];
+        for (let index = 0; index < responses.length; index += 1) {
+          const entry = responses[index];
+          if (entry.status !== "fulfilled" || !entry.value.ok) continue;
+          try {
+            const body = await entry.value.text();
+            if (index === 0) records.push(...parseFallbackJson(body));
+            else records.push(...parseFallbackLinks(body));
+          } catch (error) {
+            console.warn("Не удалось прочитать резервный источник:", error);
+          }
+        }
+        return {
+          proxies: normalizeRecords(records.filter(item => item.proxy_type !== "webproxy")).slice(0, TOP_N),
+          webproxy: normalizeRecords(records.filter(item => item.proxy_type === "webproxy")).slice(0, TOP_N),
+          updated: new Date().toISOString()
+        };
+      }
+
+      function parseFallbackJson(text) {
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch (error) {
+          return [];
+        }
+        const updatedAt = Date.parse(data && data.updated);
+        const age = Date.now() - updatedAt;
+        if (!data || !Array.isArray(data.proxies) || !Number.isFinite(updatedAt) ||
+            age < 0 || age > FALLBACK_MAX_AGE_MS) return [];
+        return data.proxies.filter(item => item && typeof item === "object").map(item => ({
+          host: item.server || item.host,
+          port: item.port,
+          secret: item.secret,
+          ping: item.ping_ms ?? item.rtt_ms ?? null,
+          verified: false,
+          proxy_type: "proxy"
+        }));
+      }
+
+      function parseFallbackLinks(text) {
+        const records = [];
+        for (const line of text.split(/\r?\n/)) {
+          const parts = line.trim().split(":");
+          if (parts.length >= 3 && /^\d+$/.test(parts[1])) {
+            records.push({
+              host: parts[0],
+              port: parts[1],
+              secret: parts.slice(2).join(":"),
+              ping: null,
+              verified: false,
+              proxy_type: "proxy"
+            });
+          }
+        }
+        const pattern = /(?:https?:\/\/)?t\.me\/(?:proxy|webproxy)\?[^\s"'<>]+|tg:\/\/(?:proxy|webproxy)\?[^\s"'<>]+/gi;
+        for (const match of text.matchAll(pattern)) {
+          const raw = match[0].replace(/[),.;\]]+$/, "");
+          try {
+            const link = new URL(raw.replace(/^t\.me\//i, "https://t.me/"));
+            const kind = link.protocol === "tg:" ? link.hostname : link.pathname.split("/").pop();
+            const query = link.searchParams;
+            records.push({
+              host: query.get("server"),
+              port: query.get("port"),
+              secret: query.get("secret"),
+              ping: null,
+              verified: false,
+              proxy_type: kind === "webproxy" ? "webproxy" : "proxy"
+            });
+          } catch (error) {
+            console.debug("Пропускаю некорректную ссылку прокси", error);
+          }
+        }
+        return records;
+      }
+
+      function renderProxies(proxies, webproxy, updated, sourceName) {
         const startHeight = panel.getBoundingClientRect().height;
         serverList.replaceChildren();
-        updatedLabel.textContent = updated ? `обновлено ${formatAge(updated)}` : "пинг из РФ";
+        document.getElementById("webproxyList").replaceChildren();
+        document.getElementById("webproxyHeading").hidden = !webproxy.length;
+        sourceLabel.textContent = `Источник: ${sourceName} · обновлено ${formatTime(updated)}`;
+        updatedLabel.textContent = proxies.length ? `${proxies.length} серверов` : "WEB-прокси";
         proxies.forEach((proxy, index) => {
-          const row = document.createElement("button");
-          row.type = "button";
-          row.className = `glass-button server-row${index === 0 ? " best" : ""}`;
-          row.style.animationDelay = `${index * 50}ms`;
-          const host = document.createElement("span");
-          host.className = "host-name";
-          host.textContent = `${proxy.host}:${proxy.port}`;
-          const badge = document.createElement("span");
-          badge.className = "ping-badge";
-          badge.textContent = `${Math.round(proxy.ping)} мс · РФ`;
-          row.append(host, badge);
-          row.addEventListener("click", () => openProxy(proxy));
-          serverList.append(row);
+          appendProxyRow(proxy, index, serverList);
+        });
+        webproxy.forEach((proxy, index) => {
+          appendProxyRow(proxy, index, document.getElementById("webproxyList"));
         });
         setState("list");
         animatePanelHeight(startHeight, panel.scrollHeight + 2);
+      }
+
+      function appendProxyRow(proxy, index, container) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = `glass-button server-row${index === 0 && proxy.verified ? " best" : ""}`;
+          row.style.animationDelay = `${index * 50}ms`;
+          const host = document.createElement("span");
+          host.className = "host-name";
+          host.textContent = proxy.port ? `${proxy.host}:${proxy.port}` : proxy.host;
+          const badge = document.createElement("span");
+          badge.className = "ping-badge";
+          badge.textContent = proxy.proxy_type === "webproxy"
+            ? "WEB"
+            : proxy.verified && proxy.ping !== null
+              ? `${Math.round(proxy.ping)} мс · РФ`
+              : "без проверки РФ";
+          row.append(host, badge);
+          row.addEventListener("click", () => openProxy(proxy));
+          container.append(row);
       }
 
       function animatePanelHeight(from, to) {
@@ -620,14 +806,17 @@
         });
       }
 
-      function formatAge(value) {
+      function formatTime(value) {
         const date = new Date(value);
+        if (!Number.isFinite(date.getTime())) return "сейчас";
         return new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
       }
 
       function openProxy(proxy) {
         haptic();
-        const url = `https://t.me/proxy?server=${encodeURIComponent(proxy.host)}&port=${proxy.port}&secret=${encodeURIComponent(proxy.secret)}`;
+        const url = proxy.proxy_type === "webproxy"
+          ? `https://t.me/webproxy?server=${encodeURIComponent(proxy.host)}&secret=${encodeURIComponent(proxy.secret)}`
+          : `https://t.me/proxy?server=${encodeURIComponent(proxy.host)}&port=${proxy.port}&secret=${encodeURIComponent(proxy.secret)}`;
         if (!app || typeof app.openTelegramLink !== "function") {
           showError();
           return;
@@ -678,7 +867,7 @@
         }
       }
 
-      findButton.addEventListener("click", findProxies);
+      document.getElementById("findButton").addEventListener("click", findProxies);
       document.getElementById("refreshButton").addEventListener("click", findProxies);
       document.getElementById("collapseButton").addEventListener("click", collapse);
       addPlanes();
